@@ -1,6 +1,10 @@
+import { execFile } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import { promisify } from 'util';
 import zlib from 'zlib';
+
+const execFileAsync = promisify(execFile);
 
 function crc32(buf: Buffer): number {
   let c = 0xffffffff;
@@ -126,6 +130,72 @@ function createSampleWav(): Buffer {
   return buf;
 }
 
+async function ensureSampleVideo(rootDir: string): Promise<void> {
+  const sampleVideoPath = path.join(rootDir, 'Demo-Studio-Reel.mp4');
+  if (fs.existsSync(sampleVideoPath)) return;
+
+  const refImage = path.join(rootDir, 'Spatial-Architecture-Grid.png');
+  try {
+    if (fs.existsSync(refImage)) {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-loop',
+          '1',
+          '-i',
+          refImage,
+          '-t',
+          '2.5',
+          '-vf',
+          'scale=640:360:force_original_aspect_ratio=increase,crop=640:360,hue=h=t*28',
+          '-r',
+          '24',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-pix_fmt',
+          'yuv420p',
+          '-movflags',
+          '+faststart',
+          '-y',
+          sampleVideoPath,
+        ],
+        { timeout: 10000 }
+      );
+    } else {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-f',
+          'lavfi',
+          '-i',
+          'testsrc2=size=640x360:rate=24:duration=2',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-pix_fmt',
+          'yuv420p',
+          '-movflags',
+          '+faststart',
+          '-y',
+          sampleVideoPath,
+        ],
+        { timeout: 10000 }
+      );
+    }
+  } catch {
+    // Host machine may not have ffmpeg installed; skip sample video generation silently
+  }
+}
+
 export async function ensureSeededVault(rootDir: string): Promise<void> {
   await fs.promises.mkdir(rootDir, { recursive: true });
   await fs.promises.mkdir(path.join(rootDir, '.lan-trash'), { recursive: true });
@@ -133,7 +203,10 @@ export async function ensureSeededVault(rootDir: string): Promise<void> {
   await fs.promises.mkdir(path.join(rootDir, '.lan-staging'), { recursive: true });
 
   const existing = (await fs.promises.readdir(rootDir)).filter((n) => !n.startsWith('.lan-'));
-  if (existing.length > 0) return;
+  if (existing.length > 0) {
+    await ensureSampleVideo(rootDir);
+    return;
+  }
 
   // Create curated folder structure
   const folders = [
@@ -237,4 +310,6 @@ export async function ensureSeededVault(rootDir: string): Promise<void> {
     'ลำดับไฟล์โปรเจกต์วิดีโอ 4K ProRes\n- ฉาก 01: เปิดฉากสตูดิโอ\n- ฉาก 02: ทดสอบการโอนไฟล์ความเร็วสูงผ่าน LAN\n- สามารถอัปโหลดไฟล์ .mp4 / .mov จาก iPhone มาเก็บในโฟลเดอร์นี้ได้ทันที\n',
     'utf8'
   );
+
+  await ensureSampleVideo(rootDir);
 }

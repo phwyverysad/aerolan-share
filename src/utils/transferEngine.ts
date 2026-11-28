@@ -1,4 +1,5 @@
 import type { TransferTask } from '../types';
+import { buildUploadRelativePath } from './selectionLogic';
 
 export interface TelemetrySnapshot {
   speedMBps: number;
@@ -35,6 +36,7 @@ async function acquireWakeLock(): Promise<WakeLockSentinelLike | null> {
 export interface UploadOptions {
   file: File;
   targetDir: string;
+  relativePath?: string;
   authToken: string;
   onTaskUpdate: (task: TransferTask) => void;
   onTelemetry: (snap: TelemetrySnapshot) => void;
@@ -43,14 +45,19 @@ export interface UploadOptions {
 /**
  * Parallel Chunked Raw Binary Upload Engine.
  * - Uses File.slice() to avoid reading full files into Safari RAM.
+ * - Preserves nested folder paths via webkitRelativePath or explicit relativePath.
  * - Sends application/octet-stream directly with X-File-Path & X-Chunk-Offset headers.
  * - Auto-tunes concurrency between 2 and 6 parallel streams based on throughput stability.
  * - Queries /api/transfer/status for resumable chunk recovery.
  */
 export async function uploadFileParallel(opts: UploadOptions): Promise<void> {
-  const { file, targetDir, authToken, onTaskUpdate, onTelemetry } = opts;
+  const { file, targetDir, relativePath, authToken, onTaskUpdate, onTelemetry } = opts;
   const taskId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const targetPath = targetDir ? `${targetDir}/${file.name}` : file.name;
+  const relFromPicker =
+    relativePath ||
+    (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+    '';
+  const targetPath = buildUploadRelativePath(targetDir, file.name, relFromPicker);
 
   // Choose chunk size: 8 MB for large files (>= 32 MB), 1 MB for smaller files so progress is responsive
   const chunkSize = file.size >= 32 * 1024 * 1024 ? 8 * 1024 * 1024 : 1024 * 1024;

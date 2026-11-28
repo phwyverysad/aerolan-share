@@ -512,3 +512,72 @@ export const ShareIOSIcon: React.FC<IconProps> = ({ className = '', size = 17 })
     <path d="M5 12V18A2 2 0 0 0 7 20H17A2 2 0 0 0 19 18V12" />
   </svg>
 );
+
+export const FileUploadIcon: React.FC<IconProps> = ({ className = '', size = 17 }) => (
+  <svg {...baseProps(size)} className={className}>
+    <path d="M14 3H7A2 2 0 0 0 5 5V19A2 2 0 0 0 7 21H17A2 2 0 0 0 19 19V8L14 3Z" />
+    <path d="M14 3V8H19" />
+    <path d="M12 17V11" />
+    <path d="M9.5 13.5L12 11L14.5 13.5" />
+  </svg>
+);
+
+export const FolderUploadIcon: React.FC<IconProps> = ({ className = '', size = 17 }) => (
+  <svg {...baseProps(size)} className={className}>
+    <path d="M3 7.5A2 2 0 0 1 5 5.5H9.4L11.4 8H19A2 2 0 0 1 21 10V17.5A2 2 0 0 1 19 19.5H5A2 2 0 0 1 3 17.5V7.5Z" />
+    <path d="M12 16.5V11.2" />
+    <path d="M9.5 13.6L12 11.2L14.5 13.6" />
+  </svg>
+);
+
+export const CutIcon: React.FC<IconProps> = ({ className = '', size = 16 }) => (
+  <svg {...baseProps(size)} className={className}>
+    <circle cx="6.5" cy="6.5" r="2.5" />
+    <circle cx="6.5" cy="17.5" r="2.5" />
+    <path d="M8.6 8.6L19.5 18.5" />
+    <path d="M14.2 12L19.5 5.5" />
+    <path d="M8.6 15.4L11.8 12.6" />
+  </svg>
+);
+
+export const PasteIcon: React.FC<IconProps> = ({ className = '', size = 16 }) => (
+  <svg {...baseProps(size)} className={className}>
+    <rect x="6" y="4.5" width="12" height="16.5" rx="2.2" />
+    <path d="M9.5 4.5V3.5A1 1 0 0 1 10.5 2.5H13.5A1 1 0 0 1 14.5 3.5V4.5" />
+    <path d="M9.5 12.5H14.5" />
+    <path d="M12 10V15" />
+  </svg>
+);
+
+export const EyeIcon: React.FC<IconProps> = ({ className = '', size = 16 }) => (
+  <svg {...baseProps(size)} className={className}>
+    <path d="M2.5 12S6 6 12 6S21.5 12 21.5 12S18 18 12 18S2.5 12 2.5 12Z" />
+    <circle cx="12" cy="12" r="2.7" />
+  </svg>
+);
+
+export const MoreVerticalIcon: React.FC<IconProps> = ({ className = '', size = 16 }) => (
+  <svg {...baseProps(size)} className={className}>
+    <circle cx="12" cy="5.5" r="1.2" fill="currentColor" stroke="none" />
+    <circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" />
+    <circle cx="12" cy="18.5" r="1.2" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export const SortIcon: React.FC<IconProps> = ({ className = '', size = 15 }) => (
+  <svg {...baseProps(size)} className={className}>
+    <path d="M4 7H14" />
+    <path d="M4 12H11" />
+    <path d="M4 17H8" />
+    <path d="M17 6V18" />
+    <path d="M14.5 15.5L17 18L19.5 15.5" />
+  </svg>
+);
+
+export const SelectAllIcon: React.FC<IconProps> = ({ className = '', size = 16 }) => (
+  <svg {...baseProps(size)} className={className}>
+    <rect x="4" y="4" width="16" height="16" rx="3" strokeDasharray="3 2.5" />
+    <path d="M8.5 12.2L11 14.7L15.8 9.5" />
+  </svg>
+);
+

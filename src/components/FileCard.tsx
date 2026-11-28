@@ -1,18 +1,23 @@
 import React, { useRef, useState } from 'react';
-import type { FileEntry, ViewMode } from '../types';
+import type { DevicePerspective, FileEntry, ViewMode } from '../types';
 import { CATEGORY_ACCENTS, formatBytes, formatDateThai } from '../utils/format';
-import { CategoryFileIcon, CheckIcon, DragGripIcon } from './SvgIcons';
+import { CategoryFileIcon, CheckIcon, DragGripIcon, EyeIcon, MoreVerticalIcon } from './SvgIcons';
+import { VideoThumbnail } from './VideoThumbnail';
 
 interface FileCardProps {
   entry: FileEntry;
   index: number;
   viewMode: ViewMode;
+  perspective: DevicePerspective;
   selected: boolean;
+  isCut: boolean;
   authToken: string;
   isDropTarget: boolean;
   readOnlyMode: boolean;
+  onCardClick: (entry: FileEntry, e: React.MouseEvent, originRect: DOMRect | null) => void;
   onToggleSelect: (path: string, shiftKey?: boolean) => void;
   onOpen: (entry: FileEntry, originRect: DOMRect | null) => void;
+  onContextMenu: (e: React.MouseEvent, entry: FileEntry) => void;
   onDragStartItem: (e: React.DragEvent, entry: FileEntry) => void;
   onDragOverFolder: (e: React.DragEvent, folderPath: string) => void;
   onDragLeaveFolder: (folderPath: string) => void;
@@ -29,12 +34,16 @@ export const FileCard: React.FC<FileCardProps> = ({
   entry,
   index,
   viewMode,
+  perspective,
   selected,
+  isCut,
   authToken,
   isDropTarget,
   readOnlyMode,
+  onCardClick,
   onToggleSelect,
   onOpen,
+  onContextMenu,
   onDragStartItem,
   onDragOverFolder,
   onDragLeaveFolder,
@@ -51,10 +60,10 @@ export const FileCard: React.FC<FileCardProps> = ({
 
   const thumbUrl =
     entry.category === 'image' && !thumbFailed && Boolean(authToken)
-      ? `/api/thumb?path=${encodeURIComponent(entry.path)}&token=${encodeURIComponent(authToken)}`
+      ? `/api/thumb?path=${encodeURIComponent(entry.path)}&v=${entry.mtime}&token=${encodeURIComponent(authToken)}`
       : null;
 
-  const cascadeDelay = `${Math.min(index * 18, 300)}ms`;
+  const cascadeDelay = `${Math.min(index * 16, 260)}ms`;
 
   // PC Cursor Spotlight & Subtle 3D Tilt
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -68,8 +77,8 @@ export const FileCard: React.FC<FileCardProps> = ({
     if (viewMode === 'grid') {
       const normX = (x / rect.width - 0.5) * 2;
       const normY = (y / rect.height - 0.5) * 2;
-      const rotY = normX * 3.2;
-      const rotX = -normY * 3.2;
+      const rotY = normX * 2.8;
+      const rotX = -normY * 2.8;
       cardRef.current.style.transform = `perspective(900px) rotateX(${rotX.toFixed(2)}deg) rotateY(${rotY.toFixed(2)}deg) translateY(-2px)`;
     }
   };
@@ -89,12 +98,31 @@ export const FileCard: React.FC<FileCardProps> = ({
     setRipples((prev) => [...prev.slice(-2), { id, x, y }]);
     setTimeout(() => {
       setRipples((prev) => prev.filter((r) => r.id !== id));
-    }, 540);
+    }, 520);
   };
 
-  const handlePrimaryActivate = () => {
+  const handlePrimaryClick = (e: React.MouseEvent) => {
+    const rect = cardRef.current?.getBoundingClientRect() ?? null;
+    onCardClick(entry, e, rect);
+  };
+
+  const handleDoubleClick = (e: React.MouseEvent) => {
+    e.stopPropagation();
     const rect = cardRef.current?.getBoundingClientRect() ?? null;
     onOpen(entry, rect);
+  };
+
+  const openContextFromButton = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    const rect = e.currentTarget.getBoundingClientRect();
+    const synthetic = {
+      ...e,
+      clientX: rect.right,
+      clientY: rect.bottom + 4,
+      preventDefault: () => e.preventDefault(),
+      stopPropagation: () => e.stopPropagation(),
+    } as React.MouseEvent;
+    onContextMenu(synthetic, entry);
   };
 
   const folderDragProps = entry.isDir
@@ -105,12 +133,49 @@ export const FileCard: React.FC<FileCardProps> = ({
       }
     : {};
 
+  const renderMediaPreview = (compact: boolean) => {
+    if (thumbUrl) {
+      return (
+        <img
+          src={thumbUrl}
+          alt={entry.name}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          onError={() => setThumbFailed(true)}
+          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+        />
+      );
+    }
+    if (entry.category === 'video') {
+      return (
+        <VideoThumbnail
+          filePath={entry.path}
+          mtime={entry.mtime}
+          authToken={authToken}
+          alt={entry.name}
+          compact={compact}
+        />
+      );
+    }
+    return (
+      <CategoryFileIcon
+        category={entry.category}
+        size={compact ? 28 : entry.isDir ? 52 : 44}
+        isDropTarget={isDropTarget}
+        className="transition-transform duration-300 group-hover:scale-105"
+      />
+    );
+  };
+
   if (viewMode === 'list') {
     return (
       <div
         ref={cardRef}
+        data-file-card="true"
+        data-entry-path={entry.path}
         draggable={!readOnlyMode}
         onDragStart={(e) => onDragStartItem(e, entry)}
+        onContextMenu={(e) => onContextMenu(e, entry)}
         {...folderDragProps}
         onPointerMove={handlePointerMove}
         onPointerLeave={handlePointerLeave}
@@ -120,11 +185,12 @@ export const FileCard: React.FC<FileCardProps> = ({
             '--card-accent-glow': accent.borderGlow,
           } as React.CSSProperties
         }
-        className={`group paper-card animate-cascade relative flex items-center gap-3 rounded-2xl px-3.5 py-2.5 overflow-hidden ${
-          selected ? 'ring-2 ring-blue-500/70 bg-blue-50/35' : ''
-        } ${isDropTarget ? 'ring-2 ring-blue-500 bg-blue-50/60 scale-[1.01]' : ''}`}
+        className={`group paper-card animate-cascade relative flex items-center gap-3 rounded-2xl px-3.5 py-2 overflow-hidden select-none ${
+          selected ? 'ring-2 ring-blue-500/80 bg-blue-50/40' : ''
+        } ${isCut ? 'opacity-55 border-dashed border-slate-400' : ''} ${
+          isDropTarget ? 'ring-2 ring-blue-500 bg-blue-50/60 scale-[1.01]' : ''
+        }`}
       >
-        {/* SVG Ripple Layer */}
         <svg className="pointer-events-none absolute inset-0 h-full w-full" aria-hidden="true">
           {ripples.map((r) => (
             <circle
@@ -139,7 +205,7 @@ export const FileCard: React.FC<FileCardProps> = ({
           ))}
         </svg>
 
-        {/* Selection checkbox (44px tap hitbox) */}
+        {/* Selection checkbox */}
         <button
           type="button"
           onClick={(e) => {
@@ -148,7 +214,7 @@ export const FileCard: React.FC<FileCardProps> = ({
           }}
           aria-label={selected ? `ยกเลิกเลือก ${entry.name}` : `เลือก ${entry.name}`}
           aria-pressed={selected}
-          className="relative z-10 flex h-11 w-11 -ml-1.5 shrink-0 items-center justify-center rounded-xl focus-visible:outline-2 focus-visible:outline-blue-500"
+          className="relative z-10 flex h-10 w-10 -ml-1 shrink-0 items-center justify-center rounded-xl focus-visible:outline-2 focus-visible:outline-blue-500"
         >
           <span
             className={`flex h-5 w-5 items-center justify-center rounded-md border transition-colors ${
@@ -161,31 +227,17 @@ export const FileCard: React.FC<FileCardProps> = ({
           </span>
         </button>
 
-        {/* Main clickable row button */}
+        {/* Main interactive trigger */}
         <button
           type="button"
           onPointerDown={triggerRipple}
-          onClick={handlePrimaryActivate}
+          onClick={handlePrimaryClick}
+          onDoubleClick={handleDoubleClick}
           aria-label={entry.isDir ? `เปิดโฟลเดอร์ ${entry.name}` : `เปิดดู ${entry.name}`}
           className="relative z-10 flex min-w-0 flex-1 items-center gap-3.5 text-left py-1 focus-visible:outline-2 focus-visible:outline-blue-500 rounded-lg"
         >
-          <div className="relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-slate-50 border border-slate-900/5">
-            {thumbUrl ? (
-              <img
-                src={thumbUrl}
-                alt={entry.name}
-                loading="lazy"
-                referrerPolicy="no-referrer"
-                onError={() => setThumbFailed(true)}
-                className="h-full w-full object-cover"
-              />
-            ) : (
-              <CategoryFileIcon
-                category={entry.category}
-                size={28}
-                isDropTarget={isDropTarget}
-              />
-            )}
+          <div className="relative flex h-11 w-14 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-slate-50 border border-slate-900/5">
+            {renderMediaPreview(true)}
           </div>
 
           <div className="min-w-0 flex-1">
@@ -204,15 +256,41 @@ export const FileCard: React.FC<FileCardProps> = ({
           </div>
         </button>
 
-        {!readOnlyMode && (
-          <div
-            className="drag-handle-touch hidden sm:flex h-9 w-8 shrink-0 cursor-grab items-center justify-center text-slate-300 transition-colors group-hover:text-slate-500 active:cursor-grabbing"
-            title="ลากเพื่อย้ายเข้าโฟลเดอร์"
-            aria-hidden="true"
+        {/* Quick Open + Context Menu Button */}
+        <div className="relative z-10 flex items-center gap-1 shrink-0">
+          {perspective === 'host' && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                const rect = cardRef.current?.getBoundingClientRect() ?? null;
+                onOpen(entry, rect);
+              }}
+              aria-label={`เปิดพรีวิว ${entry.name}`}
+              title={entry.isDir ? 'เปิดโฟลเดอร์' : 'เปิดดูตัวอย่าง'}
+              className="hidden sm:flex h-9 w-9 items-center justify-center rounded-xl text-slate-400 opacity-0 transition-all group-hover:opacity-100 hover:bg-slate-900/6 hover:text-slate-900"
+            >
+              <EyeIcon size={16} />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={openContextFromButton}
+            aria-label={`เมนูเพิ่มเติมของ ${entry.name}`}
+            className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-400 hover:bg-slate-900/6 hover:text-slate-900"
           >
-            <DragGripIcon size={15} />
-          </div>
-        )}
+            <MoreVerticalIcon size={16} />
+          </button>
+          {!readOnlyMode && (
+            <div
+              className="drag-handle-touch hidden md:flex h-9 w-7 cursor-grab items-center justify-center text-slate-300 group-hover:text-slate-500 active:cursor-grabbing"
+              title="ลากเพื่อย้ายเข้าโฟลเดอร์"
+              aria-hidden="true"
+            >
+              <DragGripIcon size={15} />
+            </div>
+          )}
+        </div>
       </div>
     );
   }
@@ -221,8 +299,11 @@ export const FileCard: React.FC<FileCardProps> = ({
   return (
     <div
       ref={cardRef}
+      data-file-card="true"
+      data-entry-path={entry.path}
       draggable={!readOnlyMode}
       onDragStart={(e) => onDragStartItem(e, entry)}
+      onContextMenu={(e) => onContextMenu(e, entry)}
       {...folderDragProps}
       onPointerMove={handlePointerMove}
       onPointerLeave={handlePointerLeave}
@@ -233,8 +314,10 @@ export const FileCard: React.FC<FileCardProps> = ({
         } as React.CSSProperties
       }
       className={`group paper-card animate-cascade relative flex flex-col rounded-2xl p-3 overflow-hidden select-none ${
-        selected ? 'ring-2 ring-blue-500/80 bg-blue-50/25' : ''
-      } ${isDropTarget ? 'ring-2 ring-blue-500 bg-blue-50/60 scale-[1.02]' : ''}`}
+        selected ? 'ring-2 ring-blue-500/85 bg-blue-50/35' : ''
+      } ${isCut ? 'opacity-55 border-dashed border-slate-400' : ''} ${
+        isDropTarget ? 'ring-2 ring-blue-500 bg-blue-50/60 scale-[1.02]' : ''
+      }`}
     >
       {/* SVG Ripple Layer */}
       <svg className="pointer-events-none absolute inset-0 h-full w-full z-0" aria-hidden="true">
@@ -251,7 +334,7 @@ export const FileCard: React.FC<FileCardProps> = ({
         ))}
       </svg>
 
-      {/* Top-right selection hitbox (44x44 for iOS touch ergonomics) */}
+      {/* Top-left quick checkbox (44px tap zone) */}
       <button
         type="button"
         onClick={(e) => {
@@ -260,7 +343,7 @@ export const FileCard: React.FC<FileCardProps> = ({
         }}
         aria-label={selected ? `ยกเลิกเลือก ${entry.name}` : `เลือก ${entry.name}`}
         aria-pressed={selected}
-        className={`absolute top-1.5 right-1.5 z-20 flex h-11 w-11 items-center justify-center rounded-xl transition-opacity focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-blue-500 ${
+        className={`absolute top-1.5 left-1.5 z-20 flex h-10 w-10 items-center justify-center rounded-xl transition-opacity focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-blue-500 ${
           selected ? 'opacity-100' : 'opacity-100 sm:opacity-0 sm:group-hover:opacity-100'
         }`}
       >
@@ -268,56 +351,70 @@ export const FileCard: React.FC<FileCardProps> = ({
           className={`flex h-5 w-5 items-center justify-center rounded-md border shadow-xs transition-all ${
             selected
               ? 'border-blue-500 bg-blue-500 text-white scale-105'
-              : 'border-slate-300/90 bg-white/90 text-transparent hover:border-slate-400'
+              : 'border-slate-300/90 bg-white/95 text-transparent hover:border-slate-400'
           }`}
         >
           <CheckIcon size={13} />
         </span>
       </button>
 
-      {/* Card interactive trigger */}
+      {/* Top-right context menu & quick preview buttons */}
+      <div className="absolute top-2 right-2 z-20 flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+        {perspective === 'host' && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              const rect = cardRef.current?.getBoundingClientRect() ?? null;
+              onOpen(entry, rect);
+            }}
+            aria-label={`เปิดพรีวิว ${entry.name}`}
+            title={entry.isDir ? 'เปิดโฟลเดอร์' : 'เปิดดูตัวอย่าง'}
+            className="hidden sm:flex h-8 w-8 items-center justify-center rounded-lg bg-white/90 text-slate-700 shadow-xs border border-slate-900/8 backdrop-blur-xs hover:bg-white hover:text-slate-950"
+          >
+            <EyeIcon size={15} />
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={openContextFromButton}
+          aria-label={`เมนูเพิ่มเติมของ ${entry.name}`}
+          title="เมนูคลิกขวา"
+          className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/90 text-slate-700 shadow-xs border border-slate-900/8 backdrop-blur-xs hover:bg-white hover:text-slate-950"
+        >
+          <MoreVerticalIcon size={15} />
+        </button>
+      </div>
+
+      {/* Main Card Body */}
       <button
         type="button"
         onPointerDown={triggerRipple}
-        onClick={handlePrimaryActivate}
+        onClick={handlePrimaryClick}
+        onDoubleClick={handleDoubleClick}
         aria-label={entry.isDir ? `เปิดโฟลเดอร์ ${entry.name}` : `เปิดดู ${entry.name}`}
         className="relative z-10 flex flex-1 flex-col text-left focus-visible:outline-2 focus-visible:outline-blue-500 rounded-xl"
       >
-        {/* Visual Preview Area */}
+        {/* Real Media / Folder Preview Area */}
         <div
-          className="relative flex h-28 w-full items-center justify-center overflow-hidden rounded-xl border border-slate-900/5 transition-colors"
+          className="relative flex h-28 w-full items-center justify-center overflow-hidden rounded-xl border border-slate-900/6 transition-colors"
           style={{
-            backgroundColor: thumbUrl ? '#F1F5F9' : accent.softBg,
+            backgroundColor:
+              thumbUrl || entry.category === 'video' ? '#F1F5F9' : accent.softBg,
           }}
         >
-          {thumbUrl ? (
-            <img
-              src={thumbUrl}
-              alt={entry.name}
-              loading="lazy"
-              referrerPolicy="no-referrer"
-              onError={() => setThumbFailed(true)}
-              className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
-            />
-          ) : (
-            <CategoryFileIcon
-              category={entry.category}
-              size={entry.isDir ? 52 : 44}
-              isDropTarget={isDropTarget}
-              className="transition-transform duration-300 group-hover:scale-105"
-            />
-          )}
+          {renderMediaPreview(false)}
 
           {isDropTarget && (
-            <div className="absolute inset-0 flex items-end justify-center bg-blue-500/10 pb-2">
-              <span className="text-xs font-semibold text-blue-700 bg-white/90 px-2.5 py-0.5 rounded-md shadow-xs">
+            <div className="absolute inset-0 flex items-end justify-center bg-blue-500/12 pb-2">
+              <span className="text-xs font-semibold text-blue-700 bg-white/95 px-2.5 py-0.5 rounded-md shadow-xs">
                 ปล่อยเพื่อย้ายเข้าโฟลเดอร์นี้
               </span>
             </div>
           )}
         </div>
 
-        {/* Clean Unboxed Metadata (Zero-Pill discipline) */}
+        {/* Clean Unboxed Metadata */}
         <div className="mt-2.5 min-w-0">
           <p className="truncate text-[13.5px] font-semibold text-slate-900 leading-snug" title={entry.name}>
             {entry.name}

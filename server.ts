@@ -1,3 +1,4 @@
+import { execFile } from 'child_process';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express from 'express';
@@ -5,6 +6,9 @@ import fs from 'fs';
 import http from 'http';
 import os from 'os';
 import path from 'path';
+import { promisify } from 'util';
+
+const execFileAsync = promisify(execFile);
 import { createServer as createViteServer } from 'vite';
 import { AuthManager } from './server/auth';
 import {
@@ -433,8 +437,91 @@ async function startServer() {
   );
 
   // ---------------------------------------------------------------------------
-  // Async Thumbnail Endpoint (Cached)
+  // Async Thumbnail Endpoint (Images + Cached Video Frame Posters via ffmpeg)
   // ---------------------------------------------------------------------------
+  const pendingVideoThumbs = new Map<string, Promise<string | null>>();
+
+  async function getOrCreateVideoThumb(absVideoPath: string, mtimeMs: number): Promise<string | null> {
+    const cacheDir = path.join(ROOT_DIR, '.lan-cache');
+    await fs.promises.mkdir(cacheDir, { recursive: true });
+    const hash = crypto
+      .createHash('sha1')
+      .update(`${absVideoPath}:${mtimeMs}`)
+      .digest('hex');
+    const outPath = path.join(cacheDir, `vthumb_${hash}.jpg`);
+
+    try {
+      await fs.promises.access(outPath);
+      return outPath;
+    } catch {
+      // Cache miss — generate once with bounded deduplication
+    }
+
+    const existing = pendingVideoThumbs.get(hash);
+    if (existing) return existing;
+
+    const job = (async () => {
+      try {
+        // Safe argument array (no shell: true), fast input seek to 0.5s
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-ss',
+            '00:00:00.5',
+            '-i',
+            absVideoPath,
+            '-frames:v',
+            '1',
+            '-vf',
+            'scale=400:-2',
+            '-q:v',
+            '4',
+            '-y',
+            outPath,
+          ],
+          { timeout: 10000 }
+        );
+        await fs.promises.access(outPath);
+        return outPath;
+      } catch {
+        // Fallback: retry at 0s in case video is shorter than 0.5s
+        try {
+          await execFileAsync(
+            'ffmpeg',
+            [
+              '-hide_banner',
+              '-loglevel',
+              'error',
+              '-i',
+              absVideoPath,
+              '-frames:v',
+              '1',
+              '-vf',
+              'scale=400:-2',
+              '-q:v',
+              '4',
+              '-y',
+              outPath,
+            ],
+            { timeout: 10000 }
+          );
+          await fs.promises.access(outPath);
+          return outPath;
+        } catch {
+          return null;
+        }
+      } finally {
+        pendingVideoThumbs.delete(hash);
+      }
+    })();
+
+    pendingVideoThumbs.set(hash, job);
+    return job;
+  }
+
   app.get('/api/thumb', auth.requireAuth, async (req, res) => {
     try {
       const relPath = typeof req.query.path === 'string' ? req.query.path : '';
@@ -445,13 +532,27 @@ async function startServer() {
         return;
       }
       const { category, mime } = classifyFile(path.basename(absolutePath), false);
-      if (category !== 'image') {
-        res.status(415).json({ error: 'Not an image' });
+
+      if (category === 'image') {
+        res.setHeader('Content-Type', mime);
+        res.setHeader('Cache-Control', 'private, max-age=3600');
+        fs.createReadStream(absolutePath, { highWaterMark: 256 * 1024 }).pipe(res);
         return;
       }
-      res.setHeader('Content-Type', mime);
-      res.setHeader('Cache-Control', 'private, max-age=3600');
-      fs.createReadStream(absolutePath, { highWaterMark: 256 * 1024 }).pipe(res);
+
+      if (category === 'video') {
+        const thumbPath = await getOrCreateVideoThumb(absolutePath, stat.mtimeMs);
+        if (!thumbPath) {
+          res.status(404).end();
+          return;
+        }
+        res.setHeader('Content-Type', 'image/jpeg');
+        res.setHeader('Cache-Control', 'private, max-age=86400');
+        fs.createReadStream(thumbPath, { highWaterMark: 128 * 1024 }).pipe(res);
+        return;
+      }
+
+      res.status(415).json({ error: 'Not a previewable media file' });
     } catch {
       res.status(404).end();
     }
