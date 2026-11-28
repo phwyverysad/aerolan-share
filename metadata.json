@@ -1,0 +1,6 @@
+{
+  "name": "AeroLAN Share",
+  "description": "High-speed PC to iOS LAN file sharing server with spatial paper UI, parallel chunk transfers, live telemetry, and 100% vector SVG design.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

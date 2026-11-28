@@ -1,0 +1,1457 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DestinationPickerModal, NamePromptModal } from './components/ActionModals';
+import {
+  ClipboardSheet,
+  PinLockGate,
+  StagingShelfCard,
+  TrashSheet,
+  UndoToast,
+} from './components/ClipboardAndStaging';
+import { ConnectSecuritySheet } from './components/ConnectSecuritySheet';
+import { FileCard } from './components/FileCard';
+import { FloatingDock } from './components/FloatingDock';
+import { MorphingSegmented } from './components/MorphingSegmented';
+import { SpatialLightbox } from './components/SpatialLightbox';
+import {
+  AeroLanLogoIcon,
+  ChevronRightIcon,
+  CloseIcon,
+  DeviceDesktopIcon,
+  DevicePhoneIcon,
+  GridIcon,
+  ListIcon,
+  QrIcon,
+  SearchIcon,
+  ShieldIcon,
+  UploadIcon,
+} from './components/SvgIcons';
+import { useOnlineStatus } from './hooks/usePWAInstall';
+import type {
+  AmbientSystemState,
+  ClientPresence,
+  ClipboardItem,
+  DevicePerspective,
+  FileCategory,
+  FileEntry,
+  HostConnectInfo,
+  NetworkInfo,
+  StagedItem,
+  TransferTask,
+  TrashRecord,
+  ViewMode,
+} from './types';
+import { formatBytes } from './utils/format';
+import {
+  downloadZipStream,
+  uploadFileParallel,
+  type TelemetrySnapshot,
+} from './utils/transferEngine';
+import { computeGridColumns, computeVirtualWindow } from './utils/virtualScroll';
+
+interface ToastState {
+  id: number;
+  message: string;
+  trashIds?: string[];
+}
+
+export default function App() {
+  const isOnline = useOnlineStatus();
+
+  // Auth & Session (kept strictly in React memory + HttpOnly cookie, never localStorage)
+  const [authToken, setAuthToken] = useState<string>('');
+  const [isLocked, setIsLocked] = useState<boolean>(false);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+
+  // Network & Device Perspective
+  const [networkInfo, setNetworkInfo] = useState<NetworkInfo | null>(null);
+  const [hostConnect, setHostConnect] = useState<HostConnectInfo | null>(null);
+  const [readOnlyMode, setReadOnlyMode] = useState<boolean>(false);
+  const [devices, setDevices] = useState<ClientPresence[]>([]);
+  const [perspective, setPerspective] = useState<DevicePerspective>(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('role') === 'ios') return 'ios';
+    const isMobileIOS = /iphone|ipad|ipod/i.test(navigator.userAgent);
+    return isMobileIOS ? 'ios' : 'host';
+  });
+
+  // File System State
+  const [currentPath, setCurrentPath] = useState<string>('');
+  const [entries, setEntries] = useState<FileEntry[]>([]);
+  const [totalFolderSize, setTotalFolderSize] = useState<number>(0);
+  const [loadingFiles, setLoadingFiles] = useState<boolean>(true);
+  const [fsError, setFsError] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [categoryFilter, setCategoryFilter] = useState<'all' | FileCategory>('all');
+  const [viewMode, setViewMode] = useState<ViewMode>('grid');
+  const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+
+  // Real-time Shared State (WebSocket synced)
+  const [clipboardItems, setClipboardItems] = useState<ClipboardItem[]>([]);
+  const [stagedItems, setStagedItems] = useState<StagedItem[]>([]);
+  const [trashItems, setTrashItems] = useState<TrashRecord[]>([]);
+
+  // Telemetry & Ambient State
+  const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
+  const [, setTransferTasks] = useState<TransferTask[]>([]);
+  const [ambientState, setAmbientState] = useState<AmbientSystemState>('idle');
+
+  // Layer 4 Overlays
+  const [lightboxEntry, setLightboxEntry] = useState<FileEntry | null>(null);
+  const [lightboxOrigin, setLightboxOrigin] = useState<DOMRect | null>(null);
+  const [connectOpen, setConnectOpen] = useState<boolean>(false);
+  const [clipboardOpen, setClipboardOpen] = useState<boolean>(false);
+  const [trashOpen, setTrashOpen] = useState<boolean>(false);
+  const [nameModalMode, setNameModalMode] = useState<'mkdir' | 'rename' | null>(null);
+  const [destModalAction, setDestModalAction] = useState<'copy' | 'move' | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  // Drag & Drop State
+  const [dropTargetFolder, setDropTargetFolder] = useState<string | null>(null);
+  const [externalFileDragOver, setExternalFileDragOver] = useState<boolean>(false);
+  const draggedPathsRef = useRef<string[]>([]);
+
+  // Virtual Scroller Refs & Dimensions
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const [containerWidth, setContainerWidth] = useState<number>(1280);
+  const [scrollTop, setScrollTop] = useState<number>(0);
+  const [viewportHeight, setViewportHeight] = useState<number>(720);
+
+  // Hidden File Inputs
+  const uploadInputRef = useRef<HTMLInputElement>(null);
+  const stageInputRef = useRef<HTMLInputElement>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const currentPathRef = useRef<string>('');
+  currentPathRef.current = currentPath;
+
+  const isAnySheetOpen = Boolean(
+    lightboxEntry || connectOpen || clipboardOpen || trashOpen || nameModalMode || destModalAction || isLocked
+  );
+
+  const showToast = useCallback((message: string, trashIds?: string[]) => {
+    setToast({ id: Date.now(), message, trashIds });
+  }, []);
+
+  const flashSuccessAmbient = useCallback(() => {
+    setAmbientState('success');
+    setTimeout(() => {
+      setAmbientState((prev) => (prev === 'success' ? 'idle' : prev));
+    }, 2400);
+  }, []);
+
+  const apiFetch = useCallback(
+    async (url: string, init: RequestInit = {}, overrideToken?: string) => {
+      const token = overrideToken ?? authToken;
+      const headers = new Headers(init.headers || {});
+      headers.set('X-Requested-With', 'AeroLAN');
+      if (token) headers.set('Authorization', `Bearer ${token}`);
+      const res = await fetch(url, {
+        ...init,
+        headers,
+        credentials: 'include',
+      });
+      if (res.status === 401) {
+        setIsLocked(true);
+      }
+      return res;
+    },
+    [authToken]
+  );
+
+  const fetchDirectory = useCallback(
+    async (relPath: string, overrideToken?: string) => {
+      setLoadingFiles(true);
+      setFsError(null);
+      try {
+        const res = await apiFetch(
+          `/api/fs/list?path=${encodeURIComponent(relPath)}`,
+          {},
+          overrideToken
+        );
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error((data as { error?: string }).error || 'ไม่สามารถโหลดรายการไฟล์ได้');
+        }
+        const data = (await res.json()) as {
+          currentPath: string;
+          entries: FileEntry[];
+          totalSize: number;
+        };
+        setCurrentPath(data.currentPath);
+        setEntries(data.entries);
+        setTotalFolderSize(data.totalSize);
+      } catch (err) {
+        setFsError((err as Error).message);
+      } finally {
+        setLoadingFiles(false);
+      }
+    },
+    [apiFetch]
+  );
+
+  const fetchAuxiliaryData = useCallback(
+    async (overrideToken?: string) => {
+      const [connectRes, trashRes, stagingRes, clipRes] = await Promise.all([
+        apiFetch('/api/auth/host-connect', {}, overrideToken),
+        apiFetch('/api/fs/trash', {}, overrideToken),
+        apiFetch('/api/staging', {}, overrideToken),
+        apiFetch('/api/clipboard', {}, overrideToken),
+      ]);
+      if (connectRes.ok) {
+        const info = (await connectRes.json()) as HostConnectInfo;
+        setHostConnect(info);
+        setReadOnlyMode(info.readOnlyMode);
+      }
+      if (trashRes.ok) {
+        const data = (await trashRes.json()) as { items: TrashRecord[] };
+        setTrashItems(data.items || []);
+      }
+      if (stagingRes.ok) {
+        const data = (await stagingRes.json()) as { items: StagedItem[] };
+        setStagedItems(data.items || []);
+      }
+      if (clipRes.ok) {
+        const data = (await clipRes.json()) as { items: ClipboardItem[] };
+        setClipboardItems(data.items || []);
+      }
+    },
+    [apiFetch]
+  );
+
+  // Initial Bootstrap: Network info + QR token / Host session
+  useEffect(() => {
+    let cancelled = false;
+    async function bootstrap() {
+      try {
+        const netRes = await fetch('/api/network/info');
+        if (netRes.ok && !cancelled) {
+          const info = (await netRes.json()) as NetworkInfo;
+          setNetworkInfo(info);
+          setReadOnlyMode(info.readOnlyMode);
+        }
+
+        const params = new URLSearchParams(window.location.search);
+        const qrParam = params.get('qr');
+        const lockParam = params.get('lock');
+
+        if (lockParam === '1') {
+          if (!cancelled) {
+            setIsLocked(true);
+            setAuthReady(true);
+            setLoadingFiles(false);
+          }
+          return;
+        }
+
+        if (qrParam) {
+          const verifyRes = await fetch('/api/auth/verify', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'AeroLAN',
+            },
+            credentials: 'include',
+            body: JSON.stringify({
+              qrToken: qrParam,
+              role: params.get('role') === 'ios' ? 'ios' : 'host',
+              deviceLabel: params.get('role') === 'ios' ? 'iPhone Safari' : 'PC Host',
+            }),
+          });
+          if (verifyRes.ok && !cancelled) {
+            const authData = (await verifyRes.json()) as { token: string };
+            setAuthToken(authData.token);
+            setIsLocked(false);
+            setAuthReady(true);
+            window.history.replaceState({}, '', '/');
+            await Promise.all([
+              fetchDirectory('', authData.token),
+              fetchAuxiliaryData(authData.token),
+            ]);
+            return;
+          }
+        }
+
+        // Default PC Host local session bootstrap
+        const hostRes = await fetch('/api/auth/host-session', {
+          method: 'POST',
+          headers: { 'X-Requested-With': 'AeroLAN' },
+          credentials: 'include',
+        });
+        if (hostRes.ok && !cancelled) {
+          const data = (await hostRes.json()) as { token: string; readOnlyMode: boolean };
+          setAuthToken(data.token);
+          setReadOnlyMode(data.readOnlyMode);
+          setIsLocked(false);
+          setAuthReady(true);
+          await Promise.all([fetchDirectory('', data.token), fetchAuxiliaryData(data.token)]);
+        } else if (!cancelled) {
+          setIsLocked(true);
+          setAuthReady(true);
+          setLoadingFiles(false);
+        }
+      } catch {
+        if (!cancelled) {
+          setAuthReady(true);
+          setLoadingFiles(false);
+        }
+      }
+    }
+    void bootstrap();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Real-time WebSocket Hub with automatic reconnection
+  useEffect(() => {
+    if (!authReady || isLocked || !authToken) return;
+    let disposed = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connectWs = () => {
+      if (disposed) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        ws.send(
+          JSON.stringify({
+            type: 'presence:identify',
+            payload: {
+              role: perspective,
+              label: perspective === 'ios' ? 'iPhone Safari' : 'PC Host',
+            },
+          })
+        );
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(String(event.data)) as {
+            type: string;
+            payload: Record<string, unknown>;
+          };
+          if (msg.type === 'init') {
+            if (Array.isArray(msg.payload.clipboard)) {
+              setClipboardItems(msg.payload.clipboard as ClipboardItem[]);
+            }
+            if (Array.isArray(msg.payload.stagedItems)) {
+              setStagedItems(msg.payload.stagedItems as StagedItem[]);
+            }
+            if (Array.isArray(msg.payload.devices)) {
+              setDevices(msg.payload.devices as ClientPresence[]);
+            }
+            if (typeof msg.payload.readOnlyMode === 'boolean') {
+              setReadOnlyMode(msg.payload.readOnlyMode);
+            }
+          } else if (msg.type === 'fs:changed') {
+            void fetchDirectory(currentPathRef.current);
+            void apiFetch('/api/fs/trash')
+              .then((r) => (r.ok ? r.json() : null))
+              .then((d) => d && setTrashItems((d as { items: TrashRecord[] }).items || []));
+          } else if (msg.type === 'clipboard:sync') {
+            setClipboardItems((msg.payload.items as ClipboardItem[]) || []);
+          } else if (msg.type === 'staging:update') {
+            setStagedItems((msg.payload.items as StagedItem[]) || []);
+          } else if (msg.type === 'presence:update') {
+            setDevices((msg.payload.devices as ClientPresence[]) || []);
+          } else if (msg.type === 'settings:update') {
+            if (typeof msg.payload.readOnlyMode === 'boolean') {
+              setReadOnlyMode(msg.payload.readOnlyMode);
+            }
+          }
+        } catch {
+          // ignore malformed frames
+        }
+      };
+
+      ws.onclose = () => {
+        if (!disposed) {
+          reconnectTimer = setTimeout(connectWs, 2500);
+        }
+      };
+    };
+
+    connectWs();
+    return () => {
+      disposed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      wsRef.current?.close();
+    };
+  }, [authReady, isLocked, authToken, perspective, fetchDirectory, apiFetch]);
+
+  // Measure Virtual Scroll Container
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const updateSize = () => {
+      setContainerWidth(el.clientWidth || 1280);
+      setViewportHeight(el.clientHeight || window.innerHeight - 200);
+    };
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    window.addEventListener('resize', updateSize);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', updateSize);
+    };
+  }, []);
+
+  // Filtered Entries
+  const filteredEntries = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return entries.filter((item) => {
+      if (categoryFilter !== 'all' && item.category !== categoryFilter) return false;
+      if (q && !item.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [entries, searchQuery, categoryFilter]);
+
+  const currentFolders = useMemo(
+    () => entries.filter((e) => e.isDir && !selectedPaths.includes(e.path)),
+    [entries, selectedPaths]
+  );
+
+  // Virtual Window Calculation
+  const gridColumns = viewMode === 'grid' ? computeGridColumns(containerWidth) : 1;
+  const rowHeight = viewMode === 'grid' ? 204 : 76;
+  const virtualWindow = useMemo(
+    () =>
+      computeVirtualWindow({
+        itemCount: filteredEntries.length,
+        columns: gridColumns,
+        rowHeight,
+        scrollTop,
+        viewportHeight,
+        overscanRows: 3,
+      }),
+    [filteredEntries.length, gridColumns, rowHeight, scrollTop, viewportHeight]
+  );
+
+  const visibleEntries = useMemo(
+    () => filteredEntries.slice(virtualWindow.startIndex, virtualWindow.endIndex),
+    [filteredEntries, virtualWindow.startIndex, virtualWindow.endIndex]
+  );
+
+  // Navigation & Selection
+  const navigateTo = useCallback(
+    (nextPath: string) => {
+      setSelectedPaths([]);
+      setSearchQuery('');
+      setCategoryFilter('all');
+      if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
+      setScrollTop(0);
+      void fetchDirectory(nextPath);
+    },
+    [fetchDirectory]
+  );
+
+  const handleToggleSelect = useCallback((entryPath: string) => {
+    setSelectedPaths((prev) =>
+      prev.includes(entryPath) ? prev.filter((p) => p !== entryPath) : [...prev, entryPath]
+    );
+  }, []);
+
+  const handleOpenEntry = useCallback(
+    (entry: FileEntry, originRect: DOMRect | null) => {
+      if (entry.isDir) {
+        navigateTo(entry.path);
+      } else {
+        setLightboxOrigin(originRect);
+        setLightboxEntry(entry);
+      }
+    },
+    [navigateTo]
+  );
+
+  // Parallel Chunked File Upload
+  const handleUploadFiles = useCallback(
+    async (files: FileList | File[]) => {
+      const list = Array.from(files);
+      if (list.length === 0) return;
+      if (readOnlyMode) {
+        showToast('โหมดอ่านอย่างเดียวเปิดใช้งานอยู่ ไม่สามารถอัปโหลดได้');
+        return;
+      }
+
+      setAmbientState('transferring');
+      let successCount = 0;
+
+      for (const file of list) {
+        try {
+          await uploadFileParallel({
+            file,
+            targetDir: currentPath,
+            authToken,
+            onTaskUpdate: (task) => {
+              setTransferTasks((prev) => {
+                const idx = prev.findIndex((t) => t.id === task.id);
+                if (idx === -1) return [task, ...prev].slice(0, 12);
+                const next = [...prev];
+                next[idx] = task;
+                return next;
+              });
+            },
+            onTelemetry: (snap) => {
+              setTelemetry(snap);
+              if (wsRef.current?.readyState === WebSocket.OPEN) {
+                wsRef.current.send(
+                  JSON.stringify({
+                    type: 'telemetry:report',
+                    payload: {
+                      active: snap.direction !== 'idle',
+                      direction: snap.direction,
+                      speedMBps: snap.speedMBps,
+                      progress: snap.progress,
+                      etaSeconds: snap.etaSeconds,
+                      streams: snap.streams,
+                      fileName: snap.activeFileName,
+                    },
+                  })
+                );
+              }
+            },
+          });
+          successCount++;
+        } catch (err) {
+          showToast((err as Error).message);
+        }
+      }
+
+      setTelemetry(null);
+      if (successCount > 0) {
+        flashSuccessAmbient();
+        showToast(`อัปโหลดสำเร็จ ${successCount} ไฟล์ด้วย Parallel Chunk Stream`);
+        await fetchDirectory(currentPath);
+      } else {
+        setAmbientState('idle');
+      }
+    },
+    [authToken, currentPath, fetchDirectory, flashSuccessAmbient, readOnlyMode, showToast]
+  );
+
+  // iOS Staging Shelf: Stage files for PC Host to pull
+  const handleStageFiles = useCallback(
+    async (files: FileList | File[]) => {
+      const list = Array.from(files);
+      if (list.length === 0) return;
+
+      setAmbientState('transferring');
+      let count = 0;
+      for (const file of list) {
+        const res = await apiFetch('/api/staging/stage', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-File-Name': encodeURIComponent(file.name),
+            'X-Sender-Label': encodeURIComponent(
+              perspective === 'ios' ? 'iPhone Safari' : 'PC Host'
+            ),
+          },
+          body: file,
+        });
+        if (res.ok) count++;
+      }
+      if (count > 0) {
+        flashSuccessAmbient();
+        showToast(`พักคิวไฟล์ ${count} รายการบน iOS Staging Shelf แล้ว`);
+      } else {
+        setAmbientState('idle');
+      }
+    },
+    [apiFetch, flashSuccessAmbient, perspective, showToast]
+  );
+
+  const handlePullStagedToPc = useCallback(
+    async (id: string) => {
+      const res = await apiFetch('/api/staging/pull', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, destination: currentPath }),
+      });
+      if (res.ok) {
+        flashSuccessAmbient();
+        showToast('ดึงไฟล์จาก iOS Staging Shelf เข้าโฟลเดอร์ PC สำเร็จ');
+        await fetchDirectory(currentPath);
+      } else {
+        const d = await res.json().catch(() => ({}));
+        showToast((d as { error?: string }).error || 'ไม่สามารถดึงไฟล์ได้');
+      }
+    },
+    [apiFetch, currentPath, fetchDirectory, flashSuccessAmbient, showToast]
+  );
+
+  const handleDismissStaged = useCallback(
+    async (id: string) => {
+      await apiFetch(`/api/staging/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+    [apiFetch]
+  );
+
+  // FS Operations (Mkdir, Rename, Copy, Move, Soft-Delete, Restore)
+  const handleCreateOrRename = async (name: string) => {
+    if (nameModalMode === 'mkdir') {
+      const res = await apiFetch('/api/fs/ops', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'mkdir', destination: currentPath, newName: name }),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        throw new Error((d as { error?: string }).error || 'สร้างโฟลเดอร์ไม่สำเร็จ');
+      }
+      flashSuccessAmbient();
+      showToast(`สร้างโฟลเดอร์ "${name}" เรียบร้อยแล้ว`);
+      await fetchDirectory(currentPath);
+    } else if (nameModalMode === 'rename' && selectedPaths.length === 1) {
+      const res = await apiFetch('/api/fs/ops', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'rename', path: selectedPaths[0], newName: name }),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        throw new Error((d as { error?: string }).error || 'เปลี่ยนชื่อไม่สำเร็จ');
+      }
+      setSelectedPaths([]);
+      showToast(`เปลี่ยนชื่อเป็น "${name}" เรียบร้อยแล้ว`);
+      await fetchDirectory(currentPath);
+    }
+  };
+
+  const handleCopyOrMove = async (destination: string) => {
+    if (!destModalAction || selectedPaths.length === 0) return;
+    const res = await apiFetch('/api/fs/ops', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: destModalAction,
+        paths: selectedPaths,
+        destination,
+      }),
+    });
+    if (!res.ok) {
+      const d = await res.json().catch(() => ({}));
+      showToast((d as { error?: string }).error || 'ดำเนินการไม่สำเร็จ');
+      return;
+    }
+    const label = destModalAction === 'copy' ? 'คัดลอก' : 'ย้าย';
+    showToast(`${label} ${selectedPaths.length} รายการเรียบร้อยแล้ว`);
+    setSelectedPaths([]);
+    await fetchDirectory(currentPath);
+  };
+
+  const handleSoftDelete = async () => {
+    if (selectedPaths.length === 0) return;
+    const res = await apiFetch('/api/fs/ops', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'delete', paths: selectedPaths }),
+    });
+    if (!res.ok) {
+      const d = await res.json().catch(() => ({}));
+      showToast((d as { error?: string }).error || 'ลบไฟล์ไม่สำเร็จ');
+      return;
+    }
+    const data = (await res.json()) as { trashed?: TrashRecord[] };
+    const trashedIds = (data.trashed || []).map((t) => t.id);
+    setSelectedPaths([]);
+    showToast(`ย้าย ${trashedIds.length} รายการลงถังขยะชั่วคราวแล้ว`, trashedIds);
+    await fetchDirectory(currentPath);
+    const trashRes = await apiFetch('/api/fs/trash');
+    if (trashRes.ok) {
+      const td = (await trashRes.json()) as { items: TrashRecord[] };
+      setTrashItems(td.items || []);
+    }
+  };
+
+  const handleRestoreTrash = async (ids: string[]) => {
+    const res = await apiFetch('/api/fs/ops', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'restore', trashIds: ids }),
+    });
+    if (res.ok) {
+      setToast(null);
+      flashSuccessAmbient();
+      showToast(`กู้คืนไฟล์ ${ids.length} รายการกลับคืนเดิมแล้ว`);
+      await fetchDirectory(currentPath);
+      const trashRes = await apiFetch('/api/fs/trash');
+      if (trashRes.ok) {
+        const td = (await trashRes.json()) as { items: TrashRecord[] };
+        setTrashItems(td.items || []);
+      }
+    }
+  };
+
+  const handleEmptyTrash = async () => {
+    const res = await apiFetch('/api/fs/ops', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'emptyTrash' }),
+    });
+    if (res.ok) {
+      setTrashItems([]);
+      showToast('ล้างถังขยะเรียบร้อยแล้ว');
+    }
+  };
+
+  // Download Single or Level-0 Store ZIP
+  const handleDownloadSelected = async () => {
+    if (selectedPaths.length === 0) return;
+    if (selectedPaths.length === 1) {
+      const item = entries.find((e) => e.path === selectedPaths[0]);
+      if (item && !item.isDir) {
+        const a = document.createElement('a');
+        a.href = `/api/transfer/download?path=${encodeURIComponent(item.path)}&download=1&token=${encodeURIComponent(authToken)}`;
+        a.download = item.name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        showToast(`เริ่มดาวน์โหลด "${item.name}"`);
+        return;
+      }
+    }
+    try {
+      setAmbientState('transferring');
+      await downloadZipStream(selectedPaths, authToken);
+      flashSuccessAmbient();
+      showToast(`ดาวน์โหลด ZIP (Level 0 Store) ${selectedPaths.length} รายการสำเร็จ`);
+    } catch (err) {
+      setAmbientState('idle');
+      showToast((err as Error).message);
+    }
+  };
+
+  // Stacked Card Drag & Drop onto Folders
+  const handleDragStartItem = (e: React.DragEvent, entry: FileEntry) => {
+    const movingPaths = selectedPaths.includes(entry.path) ? selectedPaths : [entry.path];
+    draggedPathsRef.current = movingPaths;
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('application/x-aerolan-paths', JSON.stringify(movingPaths));
+
+    // Create custom Stacked Card Deck drag preview
+    const ghost = document.createElement('div');
+    ghost.style.cssText =
+      'position:fixed;top:-9999px;left:-9999px;padding:10px 16px;background:#ffffff;border:1px solid rgba(15,23,42,0.12);border-radius:14px;box-shadow:0 12px 24px rgba(15,23,42,0.16);font-family:Plus Jakarta Sans,Noto Sans Thai,sans-serif;font-size:13px;font-weight:600;color:#0f172a;display:flex;align-items:center;gap:8px;';
+    const badge = document.createElement('span');
+    badge.style.cssText =
+      'display:inline-flex;align-items:center;justify-content:center;min-width:22px;height:22px;padding:0 6px;border-radius:999px;background:#3b82f6;color:#fff;font-size:11px;font-weight:700;';
+    badge.textContent = String(movingPaths.length);
+    const label = document.createElement('span');
+    label.textContent = movingPaths.length > 1 ? `ย้าย ${movingPaths.length} รายการ` : entry.name;
+    ghost.appendChild(badge);
+    ghost.appendChild(label);
+    document.body.appendChild(ghost);
+    e.dataTransfer.setDragImage(ghost, 24, 24);
+    setTimeout(() => ghost.remove(), 0);
+  };
+
+  const handleDragOverFolder = (e: React.DragEvent, folderPath: string) => {
+    if (readOnlyMode) return;
+    if (draggedPathsRef.current.includes(folderPath)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    setDropTargetFolder(folderPath);
+  };
+
+  const handleDropOnFolder = async (e: React.DragEvent, folderPath: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDropTargetFolder(null);
+    if (readOnlyMode) return;
+
+    const raw = e.dataTransfer.getData('application/x-aerolan-paths');
+    if (raw) {
+      try {
+        const paths = JSON.parse(raw) as string[];
+        if (paths.length > 0 && !paths.includes(folderPath)) {
+          const res = await apiFetch('/api/fs/ops', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'move', paths, destination: folderPath }),
+          });
+          if (res.ok) {
+            setSelectedPaths([]);
+            showToast(`ย้าย ${paths.length} รายการเข้าโฟลเดอร์ปลายทางแล้ว`);
+            await fetchDirectory(currentPath);
+          }
+        }
+      } catch {
+        // ignore
+      }
+      draggedPathsRef.current = [];
+      return;
+    }
+
+    // External OS files dropped directly onto a folder
+    if (e.dataTransfer.files?.length) {
+      const files = Array.from(e.dataTransfer.files);
+      setAmbientState('transferring');
+      for (const f of files) {
+        await uploadFileParallel({
+          file: f,
+          targetDir: folderPath,
+          authToken,
+          onTaskUpdate: () => {},
+          onTelemetry: (snap) => setTelemetry(snap),
+        });
+      }
+      setTelemetry(null);
+      flashSuccessAmbient();
+      showToast(`อัปโหลด ${files.length} ไฟล์เข้าโฟลเดอร์เรียบร้อยแล้ว`);
+      await fetchDirectory(currentPath);
+    }
+  };
+
+  // Security & Settings Handlers
+  const handleToggleReadOnly = async (next: boolean) => {
+    const res = await apiFetch('/api/settings/readonly', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: next }),
+    });
+    if (res.ok) {
+      setReadOnlyMode(next);
+      showToast(next ? 'เปิดโหมดอ่านอย่างเดียว (Read-Only) แล้ว' : 'ปิดโหมดอ่านอย่างเดียวแล้ว');
+    }
+  };
+
+  const handleRegeneratePin = async () => {
+    const res = await apiFetch('/api/auth/pin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ regenerate: true }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as HostConnectInfo;
+      setHostConnect(data);
+      showToast('สุ่มรหัส PIN และ QR Token ใหม่แล้ว');
+    }
+  };
+
+  const handleSetCustomPin = async (pin: string) => {
+    const res = await apiFetch('/api/auth/pin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin }),
+    });
+    if (!res.ok) {
+      const d = await res.json().catch(() => ({}));
+      throw new Error((d as { error?: string }).error || 'ไม่สามารถบันทึกรหัส PIN ได้');
+    }
+    const data = (await res.json()) as HostConnectInfo;
+    setHostConnect(data);
+    showToast('บันทึกรหัส PIN ใหม่เรียบร้อยแล้ว');
+  };
+
+  const handleLockScreen = async () => {
+    await apiFetch('/api/auth/lock', { method: 'POST' });
+    setAuthToken('');
+    setConnectOpen(false);
+    setIsLocked(true);
+  };
+
+  const handleUnlockPin = async (pin: string) => {
+    const res = await fetch('/api/auth/verify', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'AeroLAN',
+      },
+      credentials: 'include',
+      body: JSON.stringify({
+        pin,
+        role: perspective,
+        deviceLabel: perspective === 'ios' ? 'iPhone Safari' : 'PC Host',
+      }),
+    });
+    if (!res.ok) {
+      const d = await res.json().catch(() => ({}));
+      throw new Error((d as { error?: string }).error || 'รหัส PIN ไม่ถูกต้อง');
+    }
+    const data = (await res.json()) as { token: string; readOnlyMode: boolean };
+    setAuthToken(data.token);
+    setReadOnlyMode(data.readOnlyMode);
+    setIsLocked(false);
+    await Promise.all([fetchDirectory(currentPath, data.token), fetchAuxiliaryData(data.token)]);
+  };
+
+  const handleUnlockAsHost = async () => {
+    const res = await fetch('/api/auth/host-session', {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'AeroLAN' },
+      credentials: 'include',
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { token: string; readOnlyMode: boolean };
+      setAuthToken(data.token);
+      setReadOnlyMode(data.readOnlyMode);
+      setIsLocked(false);
+      await Promise.all([fetchDirectory(currentPath, data.token), fetchAuxiliaryData(data.token)]);
+    }
+  };
+
+  const handleSendClipboard = async (text: string) => {
+    const res = await apiFetch('/api/clipboard', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text,
+        role: perspective,
+        label: perspective === 'ios' ? 'iPhone Safari' : 'PC Host',
+      }),
+    });
+    if (res.ok) {
+      showToast('ซิงก์ข้อความไปยังทุกอุปกรณ์ในวง LAN แล้ว');
+    }
+  };
+
+  const breadcrumbs = useMemo(() => {
+    if (!currentPath) return [];
+    const parts = currentPath.split('/');
+    return parts.map((label, idx) => ({
+      label,
+      path: parts.slice(0, idx + 1).join('/'),
+    }));
+  }, [currentPath]);
+
+  const selectedEntryForRename =
+    selectedPaths.length === 1 ? entries.find((e) => e.path === selectedPaths[0]) : null;
+
+  return (
+    <div
+      className="relative flex h-[100dvh] w-full flex-col overflow-hidden"
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes('Files') && !readOnlyMode) {
+          e.preventDefault();
+          setExternalFileDragOver(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setExternalFileDragOver(false);
+      }}
+      onDrop={(e) => {
+        if (e.dataTransfer.files?.length && !readOnlyMode) {
+          e.preventDefault();
+          setExternalFileDragOver(false);
+          void handleUploadFiles(e.dataTransfer.files);
+        } else {
+          setExternalFileDragOver(false);
+        }
+      }}
+    >
+      {/* LAYER 0: Ambient Spatial Paper Backdrop & Dynamic Pastel Aurora */}
+      <div className={`spatial-backdrop aurora-${ambientState}`} aria-hidden="true">
+        <div className="aurora-orb aurora-orb-1" />
+        <div className="aurora-orb aurora-orb-2" />
+      </div>
+
+      {/* Hidden Native File Pickers */}
+      <input
+        ref={uploadInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        aria-hidden="true"
+        onChange={(e) => {
+          if (e.target.files?.length) {
+            void handleUploadFiles(e.target.files);
+            e.target.value = '';
+          }
+        }}
+      />
+      <input
+        ref={stageInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        aria-hidden="true"
+        onChange={(e) => {
+          if (e.target.files?.length) {
+            void handleStageFiles(e.target.files);
+            e.target.value = '';
+          }
+        }}
+      />
+
+      {/* LAYER 1–3 WRAPPER (Recesses smoothly when Layer 4 Sheet/Lightbox opens) */}
+      <div
+        className="workspace-shell relative z-10 flex h-full flex-col"
+        data-layer-recessed={isAnySheetOpen ? 'true' : 'false'}
+      >
+        {/* LAYER 2: Floating Frosted Glass Navigation (Clean 3-Zone Contract) */}
+        <header className="sticky top-0 z-20 px-3 pt-2.5 sm:px-6 sm:pt-4">
+          <div className="glass-surface mx-auto flex max-w-[1440px] items-center justify-between gap-4 sm:gap-8 rounded-2xl px-4 py-2.5 shadow-xs">
+            {/* Zone 1: Brand Wordmark */}
+            <button
+              type="button"
+              onClick={() => navigateTo('')}
+              className="inline-flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-500 rounded-lg"
+            >
+              <AeroLanLogoIcon size={28} />
+              <span className="text-[15px] font-bold tracking-tight text-slate-900">
+                AeroLAN Share
+              </span>
+            </button>
+
+            {/* Zone 2: Real-time Search */}
+            <div className="relative flex-1 max-w-md hidden md:block">
+              <SearchIcon
+                size={16}
+                className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-slate-400"
+              />
+              <label htmlFor="desktop-file-search" className="sr-only">
+                ค้นหาไฟล์หรือโฟลเดอร์
+              </label>
+              <input
+                id="desktop-file-search"
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="ค้นหาชื่อไฟล์หรือโฟลเดอร์ในหน้านี้..."
+                className="h-10 w-full rounded-xl border border-slate-900/8 bg-white/80 pl-10 pr-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="ล้างคำค้นหา"
+                  className="absolute top-1/2 right-2 -translate-y-1/2 flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                >
+                  <CloseIcon size={14} />
+                </button>
+              )}
+            </div>
+
+            {/* Zone 3: Primary Action (Connect QR & Security) */}
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setConnectOpen(true)}
+                className="inline-flex h-10 items-center gap-2 rounded-xl bg-slate-900 px-3.5 sm:px-4 text-xs font-semibold text-white transition-transform hover:bg-slate-800 active:scale-[0.97] whitespace-nowrap shrink-0"
+              >
+                <QrIcon size={16} />
+                <span>เชื่อมต่อ iOS / QR</span>
+              </button>
+            </div>
+          </div>
+        </header>
+
+        {/* LAYER 1: Workspace Canvas */}
+        <main className="mx-auto flex w-full max-w-[1440px] flex-1 flex-col overflow-hidden px-3 sm:px-6 pt-3 sm:pt-4">
+          {/* Workspace Sub-toolbar: Breadcrumb + Mode/View Morphing Segmented Controls */}
+          <div className="flex flex-col gap-2.5 pb-2.5 sm:pb-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
+              {/* Breadcrumb Trail */}
+              <nav aria-label="ตำแหน่งโฟลเดอร์ปัจจุบัน" className="flex items-center gap-1 overflow-x-auto text-sm">
+                <button
+                  type="button"
+                  onClick={() => navigateTo('')}
+                  className={`font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                    breadcrumbs.length === 0
+                      ? 'text-slate-900'
+                      : 'text-slate-500 hover:text-slate-900'
+                  }`}
+                >
+                  {networkInfo?.sharedFolderName || 'Shared Vault'}
+                </button>
+                {breadcrumbs.map((crumb, idx) => (
+                  <React.Fragment key={crumb.path}>
+                    <ChevronRightIcon size={14} className="text-slate-400 shrink-0" />
+                    <button
+                      type="button"
+                      onClick={() => navigateTo(crumb.path)}
+                      className={`truncate max-w-[180px] whitespace-nowrap transition-colors ${
+                        idx === breadcrumbs.length - 1
+                          ? 'font-semibold text-slate-900'
+                          : 'font-medium text-slate-500 hover:text-slate-900'
+                      }`}
+                    >
+                      {crumb.label}
+                    </button>
+                  </React.Fragment>
+                ))}
+              </nav>
+
+              {/* Quiet Unboxed Metadata (Zero-Pill Discipline) */}
+              <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500">
+                <span className="font-mono-tabular">{filteredEntries.length} รายการ</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono-tabular">{formatBytes(totalFolderSize)}</span>
+                <span className="hidden sm:inline" aria-hidden="true">·</span>
+                <span className="hidden sm:inline font-mono-tabular">{networkInfo?.lanUrl || 'LAN Ready'}</span>
+                {readOnlyMode && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="inline-flex items-center gap-1 font-medium text-amber-700">
+                      <ShieldIcon size={13} />
+                      <span>โหมดอ่านอย่างเดียว</span>
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Interactive Controls: PC/iOS Perspective & Grid/List Morphing Segmented */}
+            <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
+              <MorphingSegmented<DevicePerspective>
+                ariaLabel="สลับมุมมองอุปกรณ์ PC หรือ iOS"
+                value={perspective}
+                onChange={setPerspective}
+                compact
+                options={[
+                  {
+                    value: 'host',
+                    label: 'PC Host',
+                    icon: <DeviceDesktopIcon size={14} />,
+                  },
+                  {
+                    value: 'ios',
+                    label: 'iOS Client',
+                    icon: <DevicePhoneIcon size={14} />,
+                  },
+                ]}
+              />
+
+              <MorphingSegmented<ViewMode>
+                ariaLabel="สลับรูปแบบการแสดงผล"
+                value={viewMode}
+                onChange={setViewMode}
+                compact
+                options={[
+                  { value: 'grid', label: 'กริด', icon: <GridIcon size={14} /> },
+                  { value: 'list', label: 'รายการ', icon: <ListIcon size={14} /> },
+                ]}
+              />
+            </div>
+          </div>
+
+          {/* Mobile Search Input + Category Filter Bar */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-slate-900/6">
+            <div className="relative md:hidden">
+              <SearchIcon
+                size={16}
+                className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-slate-400"
+              />
+              <label htmlFor="mobile-file-search" className="sr-only">
+                ค้นหาไฟล์หรือโฟลเดอร์
+              </label>
+              <input
+                id="mobile-file-search"
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="ค้นหาไฟล์หรือโฟลเดอร์..."
+                className="h-9 w-full rounded-xl border border-slate-900/8 bg-white pl-9 pr-4 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none"
+              />
+            </div>
+
+            {/* Category Interactive Filter Buttons */}
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1 overflow-x-auto pb-0.5" role="group" aria-label="กรองตามประเภทไฟล์">
+                {(
+                  [
+                    { id: 'all', label: 'ทั้งหมด' },
+                    { id: 'folder', label: 'โฟลเดอร์' },
+                    { id: 'image', label: 'รูปภาพ' },
+                    { id: 'video', label: 'วิดีโอ' },
+                    { id: 'audio', label: 'เสียง' },
+                    { id: 'document', label: 'เอกสาร' },
+                  ] as const
+                ).map((cat) => {
+                  const active = categoryFilter === cat.id;
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setCategoryFilter(cat.id)}
+                      className={`h-8 rounded-lg px-2.5 sm:px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:bg-slate-900/6 hover:text-slate-900'
+                      }`}
+                    >
+                      {cat.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {filteredEntries.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (selectedPaths.length === filteredEntries.length) {
+                      setSelectedPaths([]);
+                    } else {
+                      setSelectedPaths(filteredEntries.map((e) => e.path));
+                    }
+                  }}
+                  className="text-xs font-medium text-slate-500 hover:text-slate-900 whitespace-nowrap shrink-0 pl-2"
+                >
+                  {selectedPaths.length === filteredEntries.length && filteredEntries.length > 0
+                    ? 'ยกเลิกเลือก'
+                    : 'เลือกทั้งหมด'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Virtualized File Canvas */}
+          <div
+            ref={scrollContainerRef}
+            onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+            data-testid="file-workspace"
+            className="relative flex-1 overflow-y-auto pt-4 pb-28 pr-0.5"
+          >
+            {loadingFiles ? (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3.5">
+                {Array.from({ length: 8 }).map((_, i) => (
+                  <div
+                    key={i}
+                    className="h-44 rounded-2xl bg-white border border-slate-900/5 p-3 animate-pulse"
+                  >
+                    <div className="h-28 rounded-xl bg-slate-100" />
+                    <div className="mt-3 h-3.5 w-3/4 rounded bg-slate-200" />
+                    <div className="mt-1.5 h-2.5 w-1/2 rounded bg-slate-100" />
+                  </div>
+                ))}
+              </div>
+            ) : fsError ? (
+              <div className="mx-auto my-12 max-w-md rounded-3xl bg-white p-8 text-center border border-slate-900/6 shadow-sm">
+                <p className="text-sm font-semibold text-slate-900">ไม่สามารถเข้าถึงโฟลเดอร์นี้ได้</p>
+                <p className="mt-1.5 text-xs text-slate-500">{fsError}</p>
+                <button
+                  type="button"
+                  onClick={() => navigateTo('')}
+                  className="mt-5 h-10 rounded-xl bg-slate-900 px-5 text-xs font-semibold text-white hover:bg-slate-800"
+                >
+                  กลับไปหน้าหลัก
+                </button>
+              </div>
+            ) : filteredEntries.length === 0 ? (
+              <div className="mx-auto my-14 max-w-md rounded-3xl bg-white/85 p-9 text-center border border-slate-900/6 shadow-xs">
+                <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-50 text-blue-600">
+                  <UploadIcon size={26} />
+                </div>
+                <h2 className="mt-4 text-base font-semibold text-slate-900">
+                  {searchQuery || categoryFilter !== 'all'
+                    ? 'ไม่พบไฟล์ที่ตรงกับเงื่อนไข'
+                    : 'โฟลเดอร์นี้ยังว่างอยู่'}
+                </h2>
+                <p className="mt-1.5 text-xs text-slate-500 leading-relaxed">
+                  {searchQuery || categoryFilter !== 'all'
+                    ? 'ลองเปลี่ยนคำค้นหาหรือล้างตัวกรองประเภทไฟล์'
+                    : 'ลากไฟล์มาวางที่นี่ หรือกดอัปโหลดจากปุ่มด้านล่างเพื่อส่งไฟล์ผ่าน LAN ความเร็วสูง'}
+                </p>
+                <div className="mt-5 flex items-center justify-center gap-2.5">
+                  {searchQuery || categoryFilter !== 'all' ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery('');
+                        setCategoryFilter('all');
+                      }}
+                      className="h-10 rounded-xl bg-slate-900 px-4 text-xs font-medium text-white hover:bg-slate-800"
+                    >
+                      ล้างตัวกรอง
+                    </button>
+                  ) : (
+                    !readOnlyMode && (
+                      <button
+                        type="button"
+                        onClick={() => uploadInputRef.current?.click()}
+                        className="inline-flex h-10 items-center gap-2 rounded-xl bg-slate-900 px-4 text-xs font-medium text-white hover:bg-slate-800"
+                      >
+                        <UploadIcon size={15} />
+                        <span>อัปโหลดไฟล์แรก</span>
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+            ) : (
+              /* Virtualized Scroll Canvas */
+              <div style={{ height: `${virtualWindow.totalHeight}px`, position: 'relative' }}>
+                <div
+                  style={{
+                    transform: `translate3d(0, ${virtualWindow.offsetY}px, 0)`,
+                  }}
+                  className={
+                    viewMode === 'grid'
+                      ? 'grid gap-3.5'
+                      : 'flex flex-col gap-2'
+                  }
+                  data-view-mode={viewMode}
+                >
+                  <div
+                    style={
+                      viewMode === 'grid'
+                        ? {
+                            display: 'grid',
+                            gridTemplateColumns: `repeat(${gridColumns}, minmax(0, 1fr))`,
+                            gap: '14px',
+                          }
+                        : { display: 'flex', flexDirection: 'column', gap: '8px' }
+                    }
+                  >
+                    {visibleEntries.map((entry, idx) => (
+                      <FileCard
+                        key={entry.path}
+                        entry={entry}
+                        index={idx}
+                        viewMode={viewMode}
+                        selected={selectedPaths.includes(entry.path)}
+                        authToken={authToken}
+                        isDropTarget={dropTargetFolder === entry.path}
+                        readOnlyMode={readOnlyMode}
+                        onToggleSelect={handleToggleSelect}
+                        onOpen={handleOpenEntry}
+                        onDragStartItem={handleDragStartItem}
+                        onDragOverFolder={handleDragOverFolder}
+                        onDragLeaveFolder={(p) => {
+                          if (dropTargetFolder === p) setDropTargetFolder(null);
+                        }}
+                        onDropOnFolder={handleDropOnFolder}
+                      />
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </main>
+
+        {/* iOS Staging Shelf Floating Card */}
+        <StagingShelfCard
+          items={stagedItems}
+          perspective={perspective}
+          readOnlyMode={readOnlyMode}
+          currentPath={currentPath}
+          onPullToPc={handlePullStagedToPc}
+          onDismiss={handleDismissStaged}
+          onStageMore={() => stageInputRef.current?.click()}
+        />
+
+        {/* LAYER 3: Dynamic Floating Action Dock */}
+        <FloatingDock
+          selectedCount={selectedPaths.length}
+          perspective={perspective}
+          readOnlyMode={readOnlyMode}
+          trashCount={trashItems.length}
+          stagedCount={stagedItems.length}
+          telemetry={telemetry}
+          onUploadClick={() => uploadInputRef.current?.click()}
+          onStageClick={() => stageInputRef.current?.click()}
+          onNewFolderClick={() => setNameModalMode('mkdir')}
+          onClipboardClick={() => setClipboardOpen(true)}
+          onTrashClick={() => setTrashOpen(true)}
+          onCopySelected={() => setDestModalAction('copy')}
+          onMoveSelected={() => setDestModalAction('move')}
+          onRenameSelected={() => setNameModalMode('rename')}
+          onDownloadSelected={handleDownloadSelected}
+          onDeleteSelected={handleSoftDelete}
+          onClearSelection={() => setSelectedPaths([])}
+        />
+      </div>
+
+      {/* External OS File Drag Overlay */}
+      {externalFileDragOver && (
+        <div className="pointer-events-none fixed inset-0 z-40 flex items-center justify-center bg-blue-600/10 backdrop-blur-sm p-6">
+          <div className="rounded-3xl bg-white/95 px-10 py-8 text-center border-2 border-dashed border-blue-500 shadow-2xl">
+            <UploadIcon size={36} className="mx-auto text-blue-600" />
+            <p className="mt-3 text-base font-semibold text-slate-900">
+              ปล่อยไฟล์เพื่ออัปโหลดเข้าสู่ /{currentPath || 'หน้าหลัก'}
+            </p>
+            <p className="mt-1 text-xs text-slate-500">
+              แบ่งไฟล์อัตโนมัติแบบ Parallel Chunked Raw Binary Stream
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Offline Connectivity Indicator (PWA Compliance) */}
+      {!isOnline && (
+        <div
+          role="alert"
+          className="fixed bottom-24 left-4 z-50 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-medium text-white shadow-lg"
+        >
+          ออฟไลน์ชั่วคราว — กรุณาตรวจสอบการเชื่อมต่อ Wi-Fi วง LAN
+        </div>
+      )}
+
+      {/* Soft-Trash Undo / Action Toast */}
+      {toast && (
+        <UndoToast
+          key={toast.id}
+          message={toast.message}
+          trashIds={toast.trashIds}
+          onUndo={handleRestoreTrash}
+          onDismiss={() => setToast(null)}
+        />
+      )}
+
+      {/* LAYER 4: Stacked Sheets & Spatial Lightbox */}
+      <SpatialLightbox
+        entry={lightboxEntry}
+        originRect={lightboxOrigin}
+        authToken={authToken}
+        onClose={() => setLightboxEntry(null)}
+      />
+
+      <ConnectSecuritySheet
+        open={connectOpen}
+        networkInfo={networkInfo}
+        hostConnect={hostConnect}
+        devices={devices}
+        readOnlyMode={readOnlyMode}
+        onClose={() => setConnectOpen(false)}
+        onToggleReadOnly={handleToggleReadOnly}
+        onRegeneratePin={handleRegeneratePin}
+        onSetCustomPin={handleSetCustomPin}
+        onLockScreen={handleLockScreen}
+      />
+
+      <ClipboardSheet
+        open={clipboardOpen}
+        items={clipboardItems}
+        onClose={() => setClipboardOpen(false)}
+        onSendText={handleSendClipboard}
+      />
+
+      <TrashSheet
+        open={trashOpen}
+        items={trashItems}
+        readOnlyMode={readOnlyMode}
+        onClose={() => setTrashOpen(false)}
+        onRestore={(id) => handleRestoreTrash([id])}
+        onEmptyTrash={handleEmptyTrash}
+      />
+
+      <NamePromptModal
+        mode={nameModalMode}
+        initialValue={nameModalMode === 'rename' ? selectedEntryForRename?.name || '' : ''}
+        onClose={() => setNameModalMode(null)}
+        onConfirm={handleCreateOrRename}
+      />
+
+      <DestinationPickerModal
+        action={destModalAction}
+        selectedCount={selectedPaths.length}
+        currentPath={currentPath}
+        folders={currentFolders}
+        onClose={() => setDestModalAction(null)}
+        onConfirm={handleCopyOrMove}
+      />
+
+      <PinLockGate
+        open={isLocked}
+        pinLength={networkInfo?.pinStatus.pinLength || 4}
+        onUnlock={handleUnlockPin}
+        onCancelAsHost={handleUnlockAsHost}
+      />
+    </div>
+  );
+}
