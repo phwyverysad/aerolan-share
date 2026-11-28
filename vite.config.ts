@@ -80,7 +80,9 @@ export default defineConfig(() => {
     server: {
       allowedHosts: true,
       hmr: process.env.DISABLE_HMR !== 'true',
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      watch: {
+        ignored: ['**/shared-vault/**', '**/.lan-trash/**', '**/.lan-cache/**', '**/.lan-staging/**'],
+      },
     },
   };
 });
